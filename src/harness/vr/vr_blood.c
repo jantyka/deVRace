@@ -9,8 +9,10 @@
 // fade out.
 //
 // Pixel blood ([VR] BloodPixel): the splatters are the game's own gib sprites (splats and chunks,
-// rarely a bone, an eyeball or a colon), turned at random and drawn with their big pixels. They
-// neither drip nor leave a trail; on the windscreen the airstream pushes them along all the same.
+// rarely a bone, an eyeball or a colon), turned at random and drawn with their big pixels. They move
+// like the drawn ones: on the lens they slide down in bursts, on the windscreen the airstream pushes
+// them along. They leave single blood pixels behind, and some more splash around where they hit.
+// In the far chase view they are smaller and stay where they hit, without any of this.
 // Until a race has loaded the sprites, the drawn splatters stand in for them.
 //
 // Debugging: DEVRACE_VR_BLOOD_TEST=<km/h> splatters the lens every 3 seconds as if a pedestrian had
@@ -51,6 +53,8 @@
 // Far chase camera: splatters this much smaller, and this share fewer
 #define VR_BLOOD_FAR_SIZE 0.6f
 #define VR_BLOOD_FAR_FEWER 0.3f
+// Pixel blood there: smaller still, and the sprites stay where they hit
+#define VR_BLOOD_FAR_SPRITE_SIZE 0.45f
 
 // Pixel blood: the sprites, the common ones first. Each splatter is a rare one at this chance.
 #define VR_BLOOD_COMMON_SPRITES 7
@@ -60,6 +64,14 @@ static const char* sprite_names[] = {
     "BONE.PIX", "EYEBALL.PIX", "COLON.PIX"
 };
 #define VR_BLOOD_SPRITE_COUNT ((int)(sizeof(sprite_names) / sizeof(sprite_names[0])))
+
+// Pixel blood: the single pixels left behind. They stay for a moment and then fade out; on the
+// windscreen, where the sprites are faster, sooner.
+#define VR_BLOOD_MAX_DROPS 1024
+#define VR_BLOOD_DROP_BATCH 128 // per draw call, the array size in drop_vertex_source
+#define VR_BLOOD_DROP_HOLD_LENS 2.0f
+#define VR_BLOOD_DROP_HOLD_WINDSCREEN 0.8f
+#define VR_BLOOD_DROP_FADE_SECONDS 0.7f
 
 // Menus: moving the mouse faster than this many screen sizes per second splatters blood, at most once
 // per cooldown
@@ -90,7 +102,20 @@ typedef struct tVR_splat {
     int sprite;   // pixel blood: index into sprites, -1 = a drawn splatter
     float pixel;  // pixel blood: size of one sprite pixel, fraction of the quad's height
     int mirrored; // pixel blood: flipped left to right
+    int still;    // pixel blood: far chase view, neither moves nor leaves pixels behind
+    float drop_x; // pixel blood: where it left the last pixel behind
+    float drop_y;
+    float drop_step; // pixel blood: distance from there to the next one
 } tVR_splat;
+
+typedef struct tVR_drop {
+    float x; // centre, 0..1 from the left and bottom edge of the quad
+    float y;
+    float size; // edge length, fraction of the quad's height, 0 = slot unused
+    float age;  // seconds, negative until it lands
+    float hold; // seconds until it starts to fade
+    float colour[3];
+} tVR_drop;
 
 typedef struct tVR_blood_sprite {
     int width; // 0 = not loaded
@@ -291,6 +316,29 @@ static const char* sprite_fragment_source =
     "void main() {\n"
     "    o_colour = texture(u_texture, v_uv) * u_alpha;\n"
     "}\n";
+
+// Pixel blood: the single pixels, one instance each. u_drop centre x/y, half edge length (as u_rect
+// above) and opacity.
+static const char* drop_vertex_source =
+    "#version 140\n"
+    "uniform vec4 u_drop[128];\n"
+    "uniform vec3 u_colour[128];\n"
+    "uniform float u_aspect;\n"
+    "flat out vec4 v_colour;\n"
+    "void main() {\n"
+    "    vec4 d = u_drop[gl_InstanceID];\n"
+    "    vec2 l = (vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2.0 - 1.0) * d.z;\n"
+    "    v_colour = vec4(u_colour[gl_InstanceID], 1.0) * d.w;\n"
+    "    gl_Position = vec4(vec2(d.x + l.x / u_aspect, d.y + l.y) * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char* drop_fragment_source =
+    "#version 140\n"
+    "flat in vec4 v_colour;\n"
+    "out vec4 o_colour;\n"
+    "void main() {\n"
+    "    o_colour = v_colour;\n"
+    "}\n";
 // clang-format on
 
 static tVR_splat splats[VR_BLOOD_MAX_SPLATS];
@@ -309,6 +357,12 @@ static GLint uniform_sprite_turn;
 static GLint uniform_sprite_aspect;
 static GLint uniform_sprite_texture;
 static GLint uniform_sprite_alpha;
+static GLuint drop_program;
+static GLint uniform_drop_drop;
+static GLint uniform_drop_colour;
+static GLint uniform_drop_aspect;
+static tVR_drop drops[VR_BLOOD_MAX_DROPS];
+static int next_drop;
 static tVR_blood_sprite sprites[VR_BLOOD_SPRITE_COUNT];
 static float quad_aspect = 1.0f;
 static int view = VR_VIEW_CHASE;
@@ -370,6 +424,13 @@ int VR_Blood_Init(void) {
         uniform_sprite_aspect = glGetUniformLocation(sprite_program, "u_aspect");
         uniform_sprite_texture = glGetUniformLocation(sprite_program, "u_texture");
         uniform_sprite_alpha = glGetUniformLocation(sprite_program, "u_alpha");
+    }
+    // Without this one the sprites leave nothing behind
+    drop_program = VR_Blood_BuildProgram(drop_vertex_source, drop_fragment_source, "Pixel blood drop shader");
+    if (drop_program != 0) {
+        uniform_drop_drop = glGetUniformLocation(drop_program, "u_drop");
+        uniform_drop_colour = glGetUniformLocation(drop_program, "u_colour");
+        uniform_drop_aspect = glGetUniformLocation(drop_program, "u_aspect");
     }
     // Sprites handed over before (or kept from an earlier session) are uploaded again
     VR_Blood_ForgetTextures();
@@ -502,7 +563,8 @@ static void VR_Blood_Shape(tVR_splat* pSplat, float pOver_kmh) {
 }
 
 // Pixel blood: one sprite pixel is 0.45 to 0.75 % of the height, up to half as big again when faster.
-// Turned at any angle and mirrored at random; no drips, droplets or trail.
+// Turned at any angle and mirrored at random; the drips, droplets and trail of the drawn splatters
+// are replaced by single pixels.
 static void VR_Blood_ShapeSprite(tVR_splat* pSplat, float pOver_kmh) {
     tVR_blood_sprite* sprite = &sprites[pSplat->sprite];
 
@@ -513,6 +575,64 @@ static void VR_Blood_ShapeSprite(tVR_splat* pSplat, float pOver_kmh) {
     pSplat->drips = 0.0f;
     pSplat->satellites = 0.0f;
     pSplat->ragged = 0.5f;
+}
+
+// Pixel blood: the colour of a random pixel of the blood splats, so that it fits the sprites
+static void VR_Blood_DropColour(float* pColour) {
+    tVR_blood_sprite* sprite;
+    uint8_t* pixel;
+    int tries;
+    int i;
+
+    pColour[0] = 0.5f;
+    pColour[1] = 0.0f;
+    pColour[2] = 0.0f;
+    // The first sprites are pure blood
+    sprite = sprites[0].width != 0 ? &sprites[0] : &sprites[1];
+    if (sprite->width == 0) {
+        return;
+    }
+    for (tries = 0; tries < 16; tries++) {
+        pixel = sprite->rgba + 4 * (int)(VR_Blood_Random() * (sprite->width * sprite->height - 1));
+        if (pixel[3] != 0) {
+            for (i = 0; i < 3; i++) {
+                pColour[i] = pixel[i] / 255.0f;
+            }
+            return;
+        }
+    }
+}
+
+// Pixel blood: a single pixel of the splatter at pX/pY, now and then a double sized one. The oldest
+// one makes room.
+static void VR_Blood_AddDrop(tVR_splat* pSplat, float pX, float pY, float pAge) {
+    tVR_drop* drop = &drops[next_drop];
+
+    next_drop = (next_drop + 1) % VR_BLOOD_MAX_DROPS;
+    drop->x = pX;
+    drop->y = pY;
+    drop->size = pSplat->pixel * (VR_Blood_Random() < 0.25f ? 2.0f : 1.0f);
+    drop->age = pAge;
+    drop->hold = (pSplat->windscreen ? VR_BLOOD_DROP_HOLD_WINDSCREEN : VR_BLOOD_DROP_HOLD_LENS) * (0.6f + 0.8f * VR_Blood_Random());
+    VR_Blood_DropColour(drop->colour);
+}
+
+// Pixel blood: distance to the next pixel left behind, on the windscreen with larger gaps
+static float VR_Blood_DropStep(tVR_splat* pSplat) {
+    return pSplat->pixel * (1.0f + 2.5f * VR_Blood_Random()) * (pSplat->windscreen ? 2.0f : 1.0f);
+}
+
+// Pixel blood: pixels splashed around the sprite when it hits
+static void VR_Blood_Splash(tVR_splat* pSplat) {
+    float angle;
+    float distance;
+    int count;
+
+    for (count = 2 + (int)(5.0f * VR_Blood_Random()); count > 0; count--) {
+        angle = 6.2832f * VR_Blood_Random();
+        distance = pSplat->radius * (0.9f + 1.1f * VR_Blood_Random());
+        VR_Blood_AddDrop(pSplat, pSplat->x + distance * cosf(angle) / quad_aspect, pSplat->y + distance * sinf(angle), pSplat->age);
+    }
 }
 
 // Faster means more splatters: 3 to 4 at 70 km/h, 7 to 8 at 100 km/h, 16 from about 170 km/h; in
@@ -587,10 +707,11 @@ static void VR_Blood_Spawn(float pSpeed_kmh) {
             VR_Blood_ShapeSprite(splat, over);
         }
         if (view == VR_VIEW_FAR_CHASE) {
-            splat->radius *= VR_BLOOD_FAR_SIZE;
-            splat->pixel *= VR_BLOOD_FAR_SIZE;
+            splat->radius *= splat->sprite >= 0 ? VR_BLOOD_FAR_SPRITE_SIZE : VR_BLOOD_FAR_SIZE;
+            splat->pixel *= VR_BLOOD_FAR_SPRITE_SIZE;
         }
         splat->windscreen = view == VR_VIEW_COCKPIT;
+        splat->still = view == VR_VIEW_FAR_CHASE;
         splat->blob_x = x;
         splat->blob_y = y;
         splat->mass = 1.0f;
@@ -599,6 +720,12 @@ static void VR_Blood_Spawn(float pSpeed_kmh) {
         splat->path_count = 1;
         splat->path[0][0] = x;
         splat->path[0][1] = y;
+        if (splat->sprite >= 0 && !splat->still) {
+            splat->drop_x = x;
+            splat->drop_y = y;
+            splat->drop_step = VR_Blood_DropStep(splat);
+            VR_Blood_Splash(splat);
+        }
     }
 }
 
@@ -648,11 +775,48 @@ void VR_SetBloodView(int pView, float pSpeed_kmh, float pSteering) {
     view_steering = VR_Blood_Clamp(pSteering, -1.0f, 1.0f);
 }
 
+// Pixel blood: how fast a sprite slides down (in quad heights per second), in bursts with short
+// stops, big ones faster than small ones
+static float VR_Blood_SlideSpeed(tVR_splat* pSplat) {
+    float burst = sinf(pSplat->age * (2.5f + 2.5f * pSplat->pace) + pSplat->seed);
+
+    return (0.06f + 0.12f * pSplat->pace) * VR_Blood_Clamp(pSplat->radius / 0.05f, 0.6f, 1.5f) * (0.1f + 1.4f * fmaxf(burst, 0.0f));
+}
+
+// Pixel blood: leaves single pixels behind along the way the sprite has moved since the last one
+static void VR_Blood_LeaveDrops(tVR_splat* pSplat) {
+    float width = 0.5f * sprites[pSplat->sprite].width * pSplat->pixel;
+    float dx = (pSplat->blob_x - pSplat->drop_x) * quad_aspect;
+    float dy = pSplat->blob_y - pSplat->drop_y;
+    float distance = hypotf(dx, dy);
+    float side;
+
+    if (distance < pSplat->drop_step) {
+        return;
+    }
+    // Mostly in the middle of the way, less towards the sides
+    side = width * (VR_Blood_Random() - 0.5f) * (0.4f + 0.8f * VR_Blood_Random()) / distance;
+    VR_Blood_AddDrop(pSplat, pSplat->blob_x - dy * side / quad_aspect, pSplat->blob_y + dx * side, 0.0f);
+    pSplat->drop_x = pSplat->blob_x;
+    pSplat->drop_y = pSplat->blob_y;
+    pSplat->drop_step = VR_Blood_DropStep(pSplat);
+}
+
+// Pixel blood on the lens: the sprite slides down, after it stuck where it hit for a moment
+static void VR_Blood_SlideOnLens(tVR_splat* pSplat, float pSeconds) {
+    if (pSplat->age < 0.25f) {
+        return;
+    }
+    pSplat->blob_y -= VR_Blood_SlideSpeed(pSplat) * pSeconds;
+    VR_Blood_LeaveDrops(pSplat);
+}
+
 // Windscreen: the airstream pushes the blob up (in quad heights per second) and to the outside of
 // a turn, in bursts; when the car stands it slowly runs down. It shrinks on its way and records the
 // points of its trail.
 static void VR_Blood_MoveOnWindscreen(tVR_splat* pSplat, float pSeconds, float pWind) {
     float speed;
+    float down;
     float travel;
     float dx;
     float dy;
@@ -663,7 +827,8 @@ static void VR_Blood_MoveOnWindscreen(tVR_splat* pSplat, float pSeconds, float p
     }
     pSplat->jitter = VR_Blood_Clamp(pSplat->jitter + (VR_Blood_Random() - 0.5f) * pSeconds * 6.0f, 0.0f, 1.0f);
     speed = (0.35f + 0.65f * pSplat->pace) * (0.5f + pSplat->jitter);
-    pSplat->blob_y += (pWind * speed - (1.0f - pWind) * 0.02f) * pSeconds;
+    down = pSplat->sprite >= 0 ? VR_Blood_SlideSpeed(pSplat) : 0.02f;
+    pSplat->blob_y += (pWind * speed - (1.0f - pWind) * down) * pSeconds;
     // Steering left (positive) pushes the blood to the right
     pSplat->blob_x += view_steering * pWind * speed * 0.35f * pSeconds;
 
@@ -704,9 +869,23 @@ void VR_Blood_Advance(float pSeconds) {
         splats[i].age += pSeconds;
         if (splats[i].windscreen) {
             VR_Blood_MoveOnWindscreen(&splats[i], pSeconds, wind);
+            if (splats[i].sprite >= 0 && splats[i].mass != 0.0f) {
+                VR_Blood_LeaveDrops(&splats[i]);
+            }
+        } else if (splats[i].sprite >= 0 && !splats[i].still) {
+            VR_Blood_SlideOnLens(&splats[i], pSeconds);
         }
         if (splats[i].age > VR_BLOOD_HOLD_SECONDS + VR_BLOOD_FADE_SECONDS) {
             splats[i].radius = 0.0f;
+        }
+    }
+    for (i = 0; i < VR_BLOOD_MAX_DROPS; i++) {
+        if (drops[i].size == 0.0f) {
+            continue;
+        }
+        drops[i].age += pSeconds;
+        if (drops[i].age > drops[i].hold + VR_BLOOD_DROP_FADE_SECONDS) {
+            drops[i].size = 0.0f;
         }
     }
     if (test_kmh > 0.0f) {
@@ -726,6 +905,11 @@ int VR_Blood_Active(void) {
     }
     for (i = 0; i < VR_BLOOD_MAX_SPLATS; i++) {
         if (splats[i].radius != 0.0f) {
+            return 1;
+        }
+    }
+    for (i = 0; i < VR_BLOOD_MAX_DROPS; i++) {
+        if (drops[i].size != 0.0f) {
             return 1;
         }
     }
@@ -757,6 +941,40 @@ static void VR_Blood_UploadSprites(void) {
     }
 }
 
+// Pixel blood: the single pixels, below the sprites (same blending, set by the caller)
+static void VR_Blood_DrawDrops(float pAspect) {
+    static GLfloat drop_data[VR_BLOOD_DROP_BATCH * 4];
+    static GLfloat colour_data[VR_BLOOD_DROP_BATCH * 3];
+    tVR_drop* drop;
+    float fade;
+    int count = 0;
+    int i;
+
+    if (drop_program == 0) {
+        return;
+    }
+    glUseProgram(drop_program);
+    glUniform1f(uniform_drop_aspect, pAspect);
+    for (i = 0; i < VR_BLOOD_MAX_DROPS; i++) {
+        drop = &drops[i];
+        if (drop->size != 0.0f && drop->age >= 0.0f) {
+            fade = 1.0f - VR_Blood_Clamp((drop->age - drop->hold) / VR_BLOOD_DROP_FADE_SECONDS, 0.0f, 1.0f);
+            drop_data[count * 4 + 0] = drop->x;
+            drop_data[count * 4 + 1] = drop->y;
+            drop_data[count * 4 + 2] = 0.5f * drop->size;
+            drop_data[count * 4 + 3] = fade;
+            memcpy(&colour_data[count * 3], drop->colour, sizeof(drop->colour));
+            count++;
+        }
+        if (count == VR_BLOOD_DROP_BATCH || (i == VR_BLOOD_MAX_DROPS - 1 && count != 0)) {
+            glUniform4fv(uniform_drop_drop, count, drop_data);
+            glUniform3fv(uniform_drop_colour, count, colour_data);
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+            count = 0;
+        }
+    }
+}
+
 // Pixel blood: draws each splatter made of a sprite as a turned quad, blended over what is there
 // already (premultiplied). Texture unit 0 is active.
 static void VR_Blood_DrawSprites(float pAspect) {
@@ -771,6 +989,7 @@ static void VR_Blood_DrawSprites(float pAspect) {
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+    VR_Blood_DrawDrops(pAspect);
     glUseProgram(sprite_program);
     glUniform1f(uniform_sprite_aspect, pAspect);
     glUniform1i(uniform_sprite_texture, 0);
@@ -779,7 +998,7 @@ static void VR_Blood_DrawSprites(float pAspect) {
         if (splat->radius == 0.0f || splat->sprite < 0 || splat->age < 0.0f) {
             continue;
         }
-        // On the windscreen it goes where the airstream pushed it, until it is over the edge
+        // On the windscreen it is gone once the airstream has pushed it over the edge
         if (splat->windscreen && splat->mass == 0.0f) {
             continue;
         }
@@ -787,8 +1006,8 @@ static void VR_Blood_DrawSprites(float pAspect) {
         if (sprite->texture == 0) {
             continue;
         }
-        x = splat->windscreen ? splat->blob_x : splat->x;
-        y = splat->windscreen ? splat->blob_y : splat->y;
+        x = splat->blob_x;
+        y = splat->blob_y;
         fade = 1.0f - VR_Blood_Clamp((splat->age - VR_BLOOD_HOLD_SECONDS) / VR_BLOOD_FADE_SECONDS, 0.0f, 1.0f);
         glBindTexture(GL_TEXTURE_2D, sprite->texture);
         glUniform4f(uniform_sprite_rect, x, y, 0.5f * sprite->width * splat->pixel, 0.5f * sprite->height * splat->pixel);
@@ -876,9 +1095,11 @@ void VR_Blood_Shutdown(void) {
     program = 0;
     vertex_array = 0;
     sprite_program = 0;
+    drop_program = 0;
     // The sprites' pixels stay, they are uploaded again by the next session
     VR_Blood_ForgetTextures();
     for (i = 0; i < VR_BLOOD_MAX_SPLATS; i++) {
         splats[i].radius = 0.0f;
     }
+    memset(drops, 0, sizeof(drops));
 }
