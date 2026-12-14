@@ -284,7 +284,7 @@ static void limit_fps(void) {
 }
 
 static int SDL3_Harness_ShowErrorMessage(char* title, char* message) {
-    fprintf(stderr, "%s: %s\n", title, message);
+    fprintf(stderr, "%s", message);
     SDL3_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message, window);
     return 0;
 }

@@ -1164,6 +1164,7 @@ void ConcussMe(void) {
 }
 
 // IDA: void __cdecl CheckHelp()
+// FUNCTION: CARM95 0x004a29aa
 void CheckHelp(void) {
 }
 
@@ -1457,7 +1458,7 @@ void CheckMapRenderMove(void) {
         } else if (KeyIsDown(KEYMAP_MOVE_RIGHT)) {
             gMap_render_x += amount;
         }
-        if (gMap_render_x == old_x && old_y == gMap_render_y) {
+        if (DR_FF(gMap_render_x) == old_x && old_y == gMap_render_y) {
             return;
         }
         SetIntegerMapRenders();
@@ -1903,12 +1904,13 @@ void CheckSystemKeys(int pRacing) {
 
     start_menu_time = PDGetTotalTime();
     CheckQuit();
-    if (!gAction_replay_mode) {
+    if (gAction_replay_mode == 0) {
+        CheckHelp();
         CheckLoadSave();
     }
     AddLostTime(PDGetTotalTime() - start_menu_time);
     CheckToggles(pRacing);
-    if (pRacing & !gAction_replay_mode) {
+    if (pRacing && !gAction_replay_mode) {
         CheckOtherRacingKeys();
     }
 }
