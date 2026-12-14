@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-VERSION="v1.1.1"
+VERSION="v1.1.2"
 REPO="jantyka/deVRace"
 STEAM_APPID=282010 # Carmageddon Max Pack
 
