@@ -6,11 +6,17 @@
 // (harness_game_config.gamepad_config, defaults in harness.c).
 //
 // In menus the d-pad and the left stick act as arrow keys, plus MenuConfirm (Enter) and MenuBack
-// (Escape). During the race the actions of [Gamepad] apply; Pratcam switches the pratcam.
+// (Escape). The right stick moves the mouse cursor; while the cursor is shown, MenuConfirm is the
+// left mouse button instead of Enter. The game hides the cursor when a key is pressed (the d-pad,
+// for example), so MenuConfirm is Enter again after that. During the race the actions of
+// [Gamepad] apply; Pratcam switches the pratcam. Once the race is over, a fresh press of
+// MenuConfirm is Enter, which cuts the wait after the race (the time bonus count included) short.
 // Rumble: light when running over a pedestrian, strong when crashing into another car.
 
 #include "constants.h"
 #include "globvars.h"
+#include "grafdata.h"
+#include "graphics.h"
 #include "harness/config.h"
 #include "harness/hooks.h"
 #include "harness/trace.h"
@@ -21,6 +27,9 @@
 #define GAMEPAD_TRIGGER_PRESS 0.5f
 #define GAMEPAD_TRIGGER_THRESHOLD 0.05f
 #define GAMEPAD_MAX_KEYS 32
+#define GAMEPAD_MOUSE_DEADZONE 0.15f
+// Screen widths per second the cursor moves with the right stick fully pushed
+#define GAMEPAD_MOUSE_SPEED 1.f
 
 static tHarness_gamepad_state gGamepad;
 static int gGamepad_debug = -1;
@@ -35,6 +44,8 @@ static const struct {
     int function;
 } gGamepad_key_actions[] = {
     { eGamepad_action_accelerate, 48 },
+    { eGamepad_action_steer_left, 46 },
+    { eGamepad_action_steer_right, 47 },
     { eGamepad_action_handbrake, 53 },
     { eGamepad_action_gear_down, 55 },
     { eGamepad_action_horn, 58 },
@@ -98,7 +109,41 @@ static void GamepadPressKey(int* pKeys, int pMark, int pKey) {
     gGamepad_keys[gGamepad_key_count++] = pKey;
 }
 
+// Whether the gamepad drives the menus (d-pad, MenuConfirm, right stick as the mouse) rather than
+// the race actions. The menu opened with Escape during a race keeps racing set;
+// gInterface_within_race_mode tells it apart
+static int GamepadInMenus(void) {
+    return !gProgram_state.racing || gInterface_within_race_mode;
+}
+
+// Whether the game shows the mouse cursor: it starts it on screens that take the mouse, shows it
+// once the mouse moves and hides it again when a key is pressed
+static int GamepadMouseCursorShown(void) {
+    return gMouse_started && gMouse_in_use;
+}
+
+// Whether MenuConfirm is held as the mouse button (pAs_click 1) or as Enter (pAs_click 0). Which of
+// the two is decided when it goes down and kept until it is released, so that one press is never
+// both: the cursor can hide while it is held (the d-pad, or a click that opens the next screen)
+static int GamepadConfirmHeld(const tHarness_gamepad_state* pState, int pAs_click) {
+    static int held;
+    static int as_click;
+
+    if (GamepadActionHeld(pState, eGamepad_action_menu_confirm)) {
+        if (!held) {
+            as_click = GamepadMouseCursorShown();
+        }
+        held = 1;
+    } else {
+        held = 0;
+    }
+    return held && as_click == pAs_click;
+}
+
 static void GamepadRaceKeys(int* pKeys, int pMark) {
+    // Set when MenuConfirm was up after the race was over, so that a button held at the finish
+    // (Handbrake is on A by default) doesn't cut the wait after the race short
+    static int finish_skip_armed;
     size_t i;
 
     for (i = 0; i < COUNT_OF(gGamepad_key_actions); i++) {
@@ -108,6 +153,14 @@ static void GamepadRaceKeys(int* pKeys, int pMark) {
     }
     if (GamepadActionHeld(&gGamepad, eGamepad_action_pratcam)) {
         GamepadPressKey(pKeys, pMark, gKey_mapping[KEYMAP_PRATCAM]);
+    }
+    // Once the race is over, Enter ends the wait after it (MungeRaceFinished)
+    if (!gRace_finished) {
+        finish_skip_armed = 0;
+    } else if (!GamepadActionHeld(&gGamepad, eGamepad_action_menu_confirm)) {
+        finish_skip_armed = 1;
+    } else if (finish_skip_armed) {
+        GamepadPressKey(pKeys, pMark, KEY_RETURN);
     }
 }
 
@@ -122,7 +175,8 @@ static void GamepadMenuKeys(int* pKeys, int pMark) {
     } else if (GamepadInputHeld(&gGamepad, eGamepad_button_dpad_right) || GamepadInputHeld(&gGamepad, eGamepad_input_left_stick_right)) {
         GamepadPressKey(pKeys, pMark, KEY_RIGHT);
     }
-    if (GamepadActionHeld(&gGamepad, eGamepad_action_menu_confirm)) {
+    // While the cursor is shown, MenuConfirm clicks (PDGamepadMouseButtons) instead
+    if (GamepadConfirmHeld(&gGamepad, 0)) {
         GamepadPressKey(pKeys, pMark, KEY_RETURN);
     }
     if (GamepadActionHeld(&gGamepad, eGamepad_action_menu_back)) {
@@ -145,12 +199,10 @@ void PDGamepadSetKeyArray(int* pKeys, int pMark) {
     memcpy(previous_keys, gGamepad_keys, sizeof(previous_keys));
     gGamepad_key_count = 0;
     if (gGamepad.connected) {
-        // The menu opened with Escape during a race keeps racing set; gInterface_within_race_mode
-        // tells it apart
-        if (gProgram_state.racing && !gInterface_within_race_mode) {
-            GamepadRaceKeys(pKeys, pMark);
-        } else {
+        if (GamepadInMenus()) {
             GamepadMenuKeys(pKeys, pMark);
+        } else {
+            GamepadRaceKeys(pKeys, pMark);
         }
     }
     // DETHRACE_GAMEPAD_DEBUG=1: log every change of the buttons and the keys they set
@@ -236,5 +288,75 @@ void PDGamepadRumble(tGamepad_rumble pKind, float pStrength) {
     } else {
         scale = config->rumble_car * MIN(1.f, pStrength);
         gHarness_platform.RumbleGamepad(scale, 0.7f * scale, 300);
+    }
+}
+
+// Reads the gamepad for the mouse functions below, which the game also calls between key polls
+// (the damage gallery turns a car while the mouse button is held). 0 when the gamepad doesn't
+// drive the mouse now
+static int GamepadMouseState(tHarness_gamepad_state* pState) {
+    if (!harness_game_config.gamepad || gHarness_platform.GetGamepadState == NULL || !gMouse_started || !GamepadInMenus()) {
+        return 0;
+    }
+    gHarness_platform.GetGamepadState(pState);
+    return pState->connected;
+}
+
+// The right stick moves the mouse cursor, in the game's screen coordinates. When the mouse itself
+// moves, the cursor goes to it.
+void PDGamepadMousePosition(int* pX_coord, int* pY_coord) {
+    // Position the mouse gave and position returned, last time
+    static int mouse_x = -1;
+    static int mouse_y = -1;
+    static int cursor_x = -1;
+    static int cursor_y = -1;
+    // Cursor position, with the fractions the stick adds up
+    static float x;
+    static float y;
+    static tU32 last_time;
+    tHarness_gamepad_state state;
+    tU32 now;
+    float period;
+    float length;
+    float speed;
+
+    if (!harness_game_config.gamepad || gHarness_platform.GetGamepadState == NULL) {
+        return;
+    }
+    // A position that differs from the mouse's last one is the mouse moving, unless it is the
+    // cursor's: without a position from the mouse (no mouse focus), the low resolution
+    // PDGetMousePosition passes back gMouse_last_x_coord / _y_coord, which DoMouseCursor set to
+    // what this returned
+    if ((*pX_coord != mouse_x || *pY_coord != mouse_y) && (*pX_coord != cursor_x || *pY_coord != cursor_y)) {
+        x = *pX_coord;
+        y = *pY_coord;
+    }
+    mouse_x = *pX_coord;
+    mouse_y = *pY_coord;
+    now = PDGetTotalTime();
+    period = last_time != 0 ? MIN(now - last_time, 100) / 1000.f : 0.f;
+    last_time = now;
+    if (GamepadMouseState(&state)) {
+        length = sqrtf(state.right_x * state.right_x + state.right_y * state.right_y);
+        if (length > GAMEPAD_MOUSE_DEADZONE) {
+            // Squared, for fine aiming with the stick pushed a little
+            speed = MIN(1.f, (length - GAMEPAD_MOUSE_DEADZONE) / (1.f - GAMEPAD_MOUSE_DEADZONE));
+            speed = speed * speed * GAMEPAD_MOUSE_SPEED * gGraf_data[gGraf_data_index].width * period / length;
+            x = MAX(0.f, MIN(gGraf_data[gGraf_data_index].width - 1.f, x + state.right_x * speed));
+            y = MAX(0.f, MIN(gGraf_data[gGraf_data_index].height - 1.f, y + state.right_y * speed));
+        }
+    }
+    cursor_x = (int)x;
+    cursor_y = (int)y;
+    *pX_coord = cursor_x;
+    *pY_coord = cursor_y;
+}
+
+// While the cursor is shown, MenuConfirm is the left mouse button
+void PDGamepadMouseButtons(int* pButton_1, int* pButton_2) {
+    tHarness_gamepad_state state;
+
+    if (GamepadMouseState(&state) && GamepadConfirmHeld(&state, 1)) {
+        *pButton_1 = 1;
     }
 }
