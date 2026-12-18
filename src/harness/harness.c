@@ -474,7 +474,7 @@ static const char* gamepad_input_names[eGamepad_input_count] = {
     "LT", "RT"
 };
 static const char* gamepad_action_names[eGamepad_action_count] = {
-    "Accelerate", "Handbrake", "GearDown", "Horn", "Recovery", "Repair", "Cockpit", "Map", "Menu",
+    "Accelerate", "SteerLeft", "SteerRight", "Handbrake", "GearDown", "Horn", "Recovery", "Repair", "Cockpit", "Map", "Menu",
     "LookLeft", "LookForward", "LookRight", "Pratcam",
     "MenuConfirm", "MenuBack"
 };
@@ -489,6 +489,8 @@ static void Harness_DefaultGamepadConfig(void) {
     tHarness_gamepad_config* c = &harness_game_config.gamepad_config;
 
     Harness_SetGamepadBinding(eGamepad_action_accelerate, -1, -1);
+    Harness_SetGamepadBinding(eGamepad_action_steer_left, -1, -1);
+    Harness_SetGamepadBinding(eGamepad_action_steer_right, -1, -1);
     Harness_SetGamepadBinding(eGamepad_action_handbrake, eGamepad_button_a, -1);
     Harness_SetGamepadBinding(eGamepad_action_gear_down, eGamepad_button_right_shoulder, -1);
     Harness_SetGamepadBinding(eGamepad_action_horn, eGamepad_button_left_stick, -1);

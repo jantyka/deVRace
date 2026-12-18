@@ -57,6 +57,8 @@ typedef enum tHarness_gamepad_input {
 // Gamepad actions configurable in [Gamepad]
 typedef enum tHarness_gamepad_action {
     eGamepad_action_accelerate,
+    eGamepad_action_steer_left,
+    eGamepad_action_steer_right,
     eGamepad_action_handbrake,
     eGamepad_action_gear_down,
     eGamepad_action_horn,

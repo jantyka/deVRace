@@ -35,6 +35,8 @@ static const struct {
     int function;
 } gGamepad_key_actions[] = {
     { eGamepad_action_accelerate, 48 },
+    { eGamepad_action_steer_left, 46 },
+    { eGamepad_action_steer_right, 47 },
     { eGamepad_action_handbrake, 53 },
     { eGamepad_action_gear_down, 55 },
     { eGamepad_action_horn, 58 },
