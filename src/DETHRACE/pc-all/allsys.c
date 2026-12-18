@@ -710,6 +710,10 @@ void PDMouseButtons(int* pButton_1, int* pButton_2) {
 
     // DOSMouseRead(...)
     gHarness_platform.GetMouseButtons(pButton_1, pButton_2);
+#ifdef DETHRACE_FIX_BUGS
+    // Added by dethrace: a gamepad button clicks while the mouse cursor is shown
+    PDGamepadMouseButtons(pButton_1, pButton_2);
+#endif
 }
 
 // IDA: void __usercall PDGetMousePosition(int *pX_coord@<EAX>, int *pY_coord@<EDX>)
@@ -746,6 +750,10 @@ void PDGetMousePosition(int* pX_coord, int* pY_coord) {
         *pX_coord = gMouse_last_x_coord + (MOUSE_SPEED_MULTIPLIER * delta_x);
         *pY_coord = gMouse_last_y_coord + (MOUSE_SPEED_MULTIPLIER * delta_y);
     }
+#ifdef DETHRACE_FIX_BUGS
+    // Added by dethrace: the gamepad's right stick moves the mouse cursor
+    PDGamepadMousePosition(pX_coord, pY_coord);
+#endif
 }
 
 // IDA: int __cdecl PDGetTotalTime()
