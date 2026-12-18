@@ -6,7 +6,9 @@
 // (harness_game_config.gamepad_config, defaults in harness.c).
 //
 // In menus the d-pad and the left stick act as arrow keys, plus MenuConfirm (Enter) and MenuBack
-// (Escape). During the race the actions of [Gamepad] apply; Pratcam switches the pratcam.
+// (Escape). During the race the actions of [Gamepad] apply; Pratcam switches the pratcam. Once
+// the race is over, a fresh press of MenuConfirm is Enter, which cuts the wait after the race (the
+// time bonus count included) short.
 // Rumble: light when running over a pedestrian, strong when crashing into another car.
 
 #include "constants.h"
@@ -101,6 +103,9 @@ static void GamepadPressKey(int* pKeys, int pMark, int pKey) {
 }
 
 static void GamepadRaceKeys(int* pKeys, int pMark) {
+    // Set when MenuConfirm was up after the race was over, so that a button held at the finish
+    // (Handbrake is on A by default) doesn't cut the wait after the race short
+    static int finish_skip_armed;
     size_t i;
 
     for (i = 0; i < COUNT_OF(gGamepad_key_actions); i++) {
@@ -110,6 +115,14 @@ static void GamepadRaceKeys(int* pKeys, int pMark) {
     }
     if (GamepadActionHeld(&gGamepad, eGamepad_action_pratcam)) {
         GamepadPressKey(pKeys, pMark, gKey_mapping[KEYMAP_PRATCAM]);
+    }
+    // Once the race is over, Enter ends the wait after it (MungeRaceFinished)
+    if (!gRace_finished) {
+        finish_skip_armed = 0;
+    } else if (!GamepadActionHeld(&gGamepad, eGamepad_action_menu_confirm)) {
+        finish_skip_armed = 1;
+    } else if (finish_skip_armed) {
+        GamepadPressKey(pKeys, pMark, KEY_RETURN);
     }
 }
 
